@@ -72,6 +72,7 @@ static class T{
   {// 規模: 体5万・服5万頂点
    var b=new List<Vector3>();var tt=new List<int>();Tube(b,tt,220,220,-.4f,.4f,BodyR);var B=new BodySurface(b.ToArray(),tt.ToArray());var v=new List<Vector3>();var t=new List<int>();Tube(v,t,220,220,-.3f,.3f,(a,y)=>.112);var w=System.Diagnostics.Stopwatch.StartNew();var r=new ClothFitSolver(v.ToArray(),t.ToArray(),B,new FitSettings()).Solve(false,null);Check("大きいメッシュ",r.penetratingAfter==0,v.Count+"頂点 "+w.ElapsedMilliseconds+"ms");}
   Sync();
+  MotionTest.Run((n,ok,i)=>Check(n,ok,i));
   {// ましゅまろPB旧方式: Chest/breast_L(複製)/breast_L(体が使う)/breast_L_end
    Func<string,Transform,Transform> t=(nm,pa)=>{var x=new Transform{name=nm,parent=pa};if(pa!=null)pa.kids.Add(x);return x;};
    var ch=t("Chest",null);var outer=t("breast_L",ch);var inner=t("breast_L",outer);var end=t("breast_L_end",inner);

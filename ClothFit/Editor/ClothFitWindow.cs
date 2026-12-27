@@ -40,6 +40,7 @@ namespace ClothFit
 
         [SerializeField] List<SwayEntry> sways = new List<SwayEntry>();
         [SerializeField] float syncReach = 0.04f;
+        [SerializeField] MotionSettings motion = new MotionSettings();
 
         VisualElement listArea, swayArea;
         HelpBox message;
@@ -105,7 +106,7 @@ namespace ClothFit
             var inspect = new Button(() => Run(true)) { text = "貫通を検査（変更なし）" };
             inspect.style.marginTop = 10;
             root.Add(inspect);
-            var fit = new Button(() => Run(false)) { text = "服を変形して貫通を直す" };
+            var fit = new Button(() => Run(false)) { text = "今のポーズの貫通だけを直す" };
             fit.style.height = 32;
             root.Add(fit);
             root.Add(new Button(Restore) { text = "服を元のメッシュに戻す" });
@@ -129,9 +130,17 @@ namespace ClothFit
             root.Add(addBone);
             AddLength(root, "同期させる距離 (mm)", "体からこの距離までの服を一緒に揺らします。離れるほど弱くなります。", 10f, 150f,
                 () => syncReach, v => syncReach = v);
-            var sync = new Button(Sync) { text = "体の揺れに服を同期する" };
-            sync.style.height = 32;
-            root.Add(sync);
+            AddSlider(root, "揺れの大きさ (度)", "想定する揺れの角度。大きく揺れる設定なら増やします。", 5f, 60f,
+                () => motion.angle, v => motion.angle = v);
+            AddSlider(root, "つぶれ・伸び (%)", "想定するつぶれと伸びの強さ。ましゅまろPBで深くつぶすなら増やします。", 0f, 70f,
+                () => motion.squish * 100f, v => motion.squish = v / 100f);
+            AddLength(root, "動き対策で広げる上限 (mm)", "動いたときの貫通が残るなら増やします。増やすほど服がふくらみます。", 0f, 50f,
+                () => motion.maxExpand, v => motion.maxExpand = v);
+            var motionFit = new Button(FitMotion) { text = "動いても貫通しないように直す（おすすめ）" };
+            motionFit.style.height = 40;
+            motionFit.style.marginTop = 6;
+            root.Add(motionFit);
+            root.Add(new Button(Sync) { text = "揺れの同期だけ行う（服の形は変えない）" });
 
             message = new HelpBox("アバターを指定し、一覧で「体」と「服」を選んでください。", HelpBoxMessageType.Info);
             root.Add(message);
@@ -142,8 +151,13 @@ namespace ClothFit
 
         static void AddLength(VisualElement parent, string label, string tip, float min, float max, Func<float> get, Action<float> set)
         {
-            var slider = new Slider(label, min, max) { value = get() * 1000f, showInputField = true, tooltip = tip };
-            slider.RegisterValueChangedCallback(e => set(e.newValue / 1000f));
+            AddSlider(parent, label, tip, min, max, () => get() * 1000f, v => set(v / 1000f));
+        }
+
+        static void AddSlider(VisualElement parent, string label, string tip, float min, float max, Func<float> get, Action<float> set)
+        {
+            var slider = new Slider(label, min, max) { value = get(), showInputField = true, tooltip = tip };
+            slider.RegisterValueChangedCallback(e => set(e.newValue));
             parent.Add(slider);
         }
 
@@ -331,6 +345,8 @@ namespace ClothFit
             public SkinnedMeshRenderer renderer;
             public Mesh source;
             public Vector3[] delta;
+            public Transform[] bones;      // null = ボーンは変更しない
+            public Mesh temporary;         // 保存後に捨てる途中のメッシュ
         }
 
         string Process(List<Entry> bodies, List<Entry> clothes, bool inspectOnly, List<PendingMesh> pending, List<Vector3> points)
@@ -395,8 +411,9 @@ namespace ClothFit
             {
                 string shape;
                 Mesh mesh = MeshWriter.Create(p.source, p.delta, output == 1, updateNormals, out shape);
-                MeshWriter.Save(mesh, p.source);
+                MeshWriter.Save(mesh, p.renderer.sharedMesh);
                 Undo.RecordObject(p.renderer, "服の貫通修正");
+                if (p.bones != null) p.renderer.bones = p.bones;
                 p.renderer.sharedMesh = mesh;
                 if (shape != null) p.renderer.SetBlendShapeWeight(mesh.GetBlendShapeIndex(shape), 100f);
                 PrefabUtility.RecordPrefabInstancePropertyModifications(p.renderer);
@@ -405,22 +422,95 @@ namespace ClothFit
             AssetDatabase.SaveAssets();
         }
 
+        bool CollectSways(out HashSet<Transform> synced, out HashSet<Transform> all)
+        {
+            synced = new HashSet<Transform>();
+            all = new HashSet<Transform>();
+            if (avatar != null)
+                foreach (PhysBoneFinder.Chain chain in PhysBoneFinder.Find(avatar))
+                {
+                    all.UnionWith(chain.bones);
+                    if (sways.Any(e => e.enabled && e.component == chain.component)) synced.UnionWith(chain.bones);
+                }
+            foreach (SwayEntry e in sways)
+                if (e.enabled && e.component == null && e.root != null) synced.UnionWith(PhysBoneFinder.WithDescendants(e.root));
+            if (synced.Count == 0) Show("同期する揺れボーンを1つ以上選んでください。", HelpBoxMessageType.Warning);
+            return synced.Count > 0;
+        }
+
+        /// <summary>揺れの同期、静止時の修正、動いたときの修正をまとめて行う。</summary>
+        void FitMotion()
+        {
+            const string title = "動いても貫通しないように直す";
+            List<Entry> bodies, clothes;
+            if (!Prepare(out bodies, out clothes)) return;
+            var pending = new List<PendingMesh>();
+            try
+            {
+                HashSet<Transform> synced, all;
+                if (!CollectSways(out synced, out all)) return;
+                EditorUtility.DisplayProgressBar(title, "体の動きを計算中", 0f);
+                List<SkinnedMeshRenderer> bodyRenderers = bodies.Select(b => b.renderer).ToList();
+                var sync = new PhysBoneSync(bodyRenderers, synced, all);
+                var fitter = new MotionFitter(bodyRenderers, synced, settings, motion);
+
+                var lines = new List<string>();
+                var points = new List<Vector3>();
+                bool left = false;
+                var layer = new List<PendingMesh>();
+                for (int i = 0; i < clothes.Count; i++)
+                {
+                    if (i > 0 && clothes[i].role != clothes[i - 1].role)
+                    {
+                        foreach (PendingMesh l in layer) fitter.AddLayer(l.renderer, l.source, l.bones ?? l.renderer.bones, l.delta);
+                        layer.Clear();
+                    }
+                    SkinnedMeshRenderer r = clothes[i].renderer;
+                    int index = i;
+                    PhysBoneSync.Result s = sync.Apply(r, syncReach, settings.rigidSize);
+                    var p = new PendingMesh { renderer = r, source = s.mesh ?? r.sharedMesh, bones = s.bones, temporary = s.mesh };
+                    pending.Add(p);
+                    MotionFitter.Result result = fitter.Fit(r, p.source, p.bones ?? r.bones, f =>
+                        EditorUtility.DisplayCancelableProgressBar(title, r.name, (index + f) / clothes.Count));
+                    if (result == null) { Show("中断しました。何も変更していません。", HelpBoxMessageType.Info); return; }
+                    p.delta = result.delta;
+                    layer.Add(p);
+                    points.AddRange(result.restPoints);
+                    left |= result.motionAfter > 0 || result.restAfter > 0;
+
+                    string line = r.name + ": 静止時の貫通 " + result.restBefore + " → " + result.restAfter
+                                + " か所 / 動き" + fitter.PoseCount + "姿勢の合計 " + result.motionBefore + " → " + result.motionAfter
+                                + " か所（最大移動 " + (result.maxMove * 1000f).ToString("0.0") + " mm）";
+                    if (result.motionAfter > 0) line += "\n　最も残っている動き: " + result.worstPose;
+                    lines.Add(line);
+                }
+                Apply(pending.Where(p => p.temporary != null || p.delta.Any(d => d != Vector3.zero)).ToList());
+                markers = points;
+                if (left) lines.Add("残っている場合は「動き対策で広げる上限」か「体との隙間」を増やし、元のメッシュに戻してからやり直してください。");
+                Show(string.Join("\n", lines), left ? HelpBoxMessageType.Warning : HelpBoxMessageType.Info);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogException(ex);
+                Show("エラー: " + ex.Message, HelpBoxMessageType.Error);
+            }
+            finally
+            {
+                foreach (PendingMesh p in pending)
+                    if (p.temporary != null) DestroyImmediate(p.temporary);
+                EditorUtility.ClearProgressBar();
+                SceneView.RepaintAll();
+            }
+        }
+
         void Sync()
         {
             List<Entry> bodies, clothes;
             if (!Prepare(out bodies, out clothes)) return;
             try
             {
-                var synced = new HashSet<Transform>();
-                var all = new HashSet<Transform>();
-                foreach (PhysBoneFinder.Chain chain in PhysBoneFinder.Find(avatar))
-                {
-                    all.UnionWith(chain.bones);
-                    if (sways.Any(e => e.enabled && e.component == chain.component)) synced.UnionWith(chain.bones);
-                }
-                foreach (SwayEntry e in sways)
-                    if (e.enabled && e.component == null && e.root != null) synced.UnionWith(PhysBoneFinder.WithDescendants(e.root));
-                if (synced.Count == 0) { Show("同期する揺れボーンを1つ以上選んでください。", HelpBoxMessageType.Warning); return; }
+                HashSet<Transform> synced, all;
+                if (!CollectSways(out synced, out all)) return;
 
                 EditorUtility.DisplayProgressBar("揺れの同期", "体を読み取り中", 0f);
                 var sync = new PhysBoneSync(bodies.Select(b => b.renderer), synced, all);

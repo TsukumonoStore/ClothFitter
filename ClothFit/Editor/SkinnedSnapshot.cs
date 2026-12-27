@@ -15,16 +15,21 @@ namespace ClothFit
 
         public static SkinnedSnapshot Capture(SkinnedMeshRenderer renderer)
         {
-            Mesh mesh = renderer.sharedMesh;
+            return Capture(renderer, renderer.sharedMesh, renderer.bones, null);
+        }
+
+        /// <summary>シェイプキーの値と位置は renderer のまま、メッシュ・ボーン・姿勢を差し替えて計算する。</summary>
+        public static SkinnedSnapshot Capture(SkinnedMeshRenderer renderer, Mesh mesh, Transform[] bones, MotionPose pose)
+        {
             Vector3[] local = mesh.vertices;
             if (local.Length == 0)
                 throw new InvalidOperationException("「" + mesh.name + "」の頂点を読めません。FBXのインポート設定で Read/Write を有効にしてください。");
             ApplyBlendShapes(renderer, mesh, local);
 
-            var snap = new SkinnedSnapshot 
+            var snap = new SkinnedSnapshot
             {
                 posed = local,
-                toWorld = BuildMatrices(renderer.bones, mesh.bindposes, mesh.boneWeights, renderer.transform.localToWorldMatrix, local.Length)
+                toWorld = BuildMatrices(bones, mesh.bindposes, mesh.boneWeights, renderer.transform.localToWorldMatrix, local.Length, pose)
             };
             snap.world = new Vector3[local.Length];
             for (int i = 0; i < local.Length; i++) snap.world[i] = snap.toWorld[i].MultiplyPoint3x4(local[i]);
@@ -38,6 +43,14 @@ namespace ClothFit
                     snap.triangles[i + 2] = t;
                 }
             return snap;
+        }
+
+        /// <summary>メッシュ座標で delta だけ動かしたときのワールド頂点。</summary>
+        public Vector3[] WorldWith(Vector3[] delta)
+        {
+            var result = new Vector3[posed.Length];
+            for (int i = 0; i < result.Length; i++) result[i] = toWorld[i].MultiplyPoint3x4(posed[i] + delta[i]);
+            return result;
         }
 
         public Vector3[] ToMeshSpace(Vector3[] worldDelta)
@@ -59,7 +72,8 @@ namespace ClothFit
             return list.ToArray();
         }
 
-        public static Matrix4x4[] BuildMatrices(Transform[] bones, Matrix4x4[] bind, BoneWeight[] weights, Matrix4x4 own, int vertexCount)
+        public static Matrix4x4[] BuildMatrices(Transform[] bones, Matrix4x4[] bind, BoneWeight[] weights, Matrix4x4 own, int vertexCount,
+                                                 MotionPose pose = null)
         {
             var result = new Matrix4x4[vertexCount];
             if (weights.Length != vertexCount || bind.Length == 0 || bones.Length == 0)
@@ -69,7 +83,10 @@ namespace ClothFit
             }
             var skin = new Matrix4x4[bind.Length];
             for (int b = 0; b < skin.Length; b++)
-                skin[b] = b < bones.Length && bones[b] != null ? bones[b].localToWorldMatrix * bind[b] : own;
+                {
+                if (b >= bones.Length || bones[b] == null) skin[b] = own;
+                else skin[b] = (pose == null ? bones[b].localToWorldMatrix : pose.BoneToWorld(bones[b])) * bind[b];
+            }
 
             for (int i = 0; i < vertexCount; i++)
             {

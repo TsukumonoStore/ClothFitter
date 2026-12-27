@@ -336,12 +336,12 @@ namespace ClothFit
             return bind;
         }
 
-        static int IndexAt(BoneWeight w, int k)
+        public static int IndexAt(BoneWeight w, int k)
         {
             return k == 0 ? w.boneIndex0 : k == 1 ? w.boneIndex1 : k == 2 ? w.boneIndex2 : w.boneIndex3;
         }
 
-        static float WeightAt(BoneWeight w, int k)
+        public static float WeightAt(BoneWeight w, int k)
         {
             return k == 0 ? w.weight0 : k == 1 ? w.weight1 : k == 2 ? w.weight2 : w.weight3;
         }
